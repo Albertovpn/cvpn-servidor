@@ -134,7 +134,7 @@ $DOMINIO_CONFIG {
     tls /etc/caddy/cf-origin/origin.pem /etc/caddy/cf-origin/origin.key
     @nocf not remote_ip $IPS
     abort @nocf
-    @api path /config /upload
+    @api path /config /upload /reto /registro
     handle @api {
         reverse_proxy 127.0.0.1:$PUERTO
     }
