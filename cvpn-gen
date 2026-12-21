@@ -1,0 +1,36 @@
+#!/bin/bash
+# cvpn-gen: claves del Gen autorizadas para publicar el JSON en /upload.
+#   cvpn-gen autorizar <clave>   añade una clave (la que copia "Clave del Gen")
+#   cvpn-gen quitar <numero>     quita la clave con ese número (ver "lista")
+#   cvpn-gen lista               muestra las claves autorizadas
+set -e
+F=/etc/systemd/system/cvpn-tiempo.service.d/publish.conf
+ACT=$(sed -n 's/^Environment=PUBLISH_KEYS=//p' "$F" 2>/dev/null || true)
+IFS=',' read -r -a CLAVES <<< "$ACT"
+
+guardar() {
+  local lista; lista=$(IFS=','; echo "${CLAVES[*]}")
+  mkdir -p "$(dirname "$F")"
+  printf '[Service]\nEnvironment=PUBLISH_KEYS=%s\n' "$lista" > "$F"
+  chmod 600 "$F"
+  systemctl daemon-reload && systemctl restart cvpn-tiempo
+  sleep 2; systemctl is-active --quiet cvpn-tiempo && echo "Servidor reiniciado con ${#CLAVES[@]} clave(s) autorizada(s)."
+}
+
+case "$1" in
+  autorizar)
+    K=$(echo "$2" | tr -d ' \r\n')
+    [ -n "$K" ] || { echo "Uso: cvpn-gen autorizar <clave>"; exit 1; }
+    # Sólo se acepta una clave pública EC válida (evita pegar texto roto o una clave equivocada).
+    node -e 'const c=require("crypto");const k=c.createPublicKey({key:Buffer.from(process.argv[1],"base64"),format:"der",type:"spki"});if(k.asymmetricKeyType!=="ec")throw 1' "$K" 2>/dev/null \
+      || { echo "Esa clave no es válida. Cópiala otra vez con el botón Copiar del Gen."; exit 1; }
+    for c in "${CLAVES[@]}"; do [ "$c" = "$K" ] && { echo "Esa clave ya estaba autorizada."; exit 0; }; done
+    CLAVES+=("$K"); guardar ;;
+  quitar)
+    i=$(( ${2:-0} - 1 ))
+    [ "$i" -ge 0 ] && [ "$i" -lt "${#CLAVES[@]}" ] || { echo "Número no válido. Mira: cvpn-gen lista"; exit 1; }
+    unset 'CLAVES[i]'; CLAVES=("${CLAVES[@]}"); guardar ;;
+  *)
+    [ "${#CLAVES[@]}" -gt 0 ] && [ -n "${CLAVES[0]}" ] || { echo "No hay claves autorizadas."; exit 0; }
+    n=1; for c in "${CLAVES[@]}"; do echo "$n) ${c:0:12}...${c: -12}"; n=$((n+1)); done ;;
+esac
