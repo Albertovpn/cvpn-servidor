@@ -67,8 +67,36 @@ try { config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch (e) {}
 let bloqueos = {};
 try { bloqueos = JSON.parse(fs.readFileSync(BLOQUEOS_FILE, 'utf8')); } catch (e) {}
 
-function guardarAtomico(file, obj) {
-  try { fs.writeFileSync(file + '.tmp', JSON.stringify(obj)); fs.renameSync(file + '.tmp', file); }
+// ---- Clave del JSON: NO va en el APK -------------------------------------------
+// La genera/elige el Gen y la sube firmada junto con el JSON (/upload). El servidor
+// sólo la entrega a una app que demuestra con Key Attestation (certificado del chip
+// firmado por Google) que es la app original en un móvil real sin modificar, y la
+// entrega cifrada con la clave de ESE chip. clave.json y registros.json no se
+// sincronizan con la otra VPS (sólo la principal atiende /registro).
+const CLAVE_FILE = process.env.CLAVE_FILE || path.join(path.dirname(STORE_FILE), 'clave.json');
+const REGISTROS_FILE = process.env.REGISTROS_FILE || path.join(path.dirname(STORE_FILE), 'registros.json');
+const APP_PAQUETE = process.env.APP_PAQUETE || 'com.connection.vpn';
+// SHA-256 del certificado de firma de la app (añadir aquí el de Google Play cuando se publique).
+const APP_FIRMAS = (process.env.APP_FIRMAS || '7fd73ed6fd54a5eeaa98bb9c9302dc294d20a40e6d8b25e5f9dd18cf1e4e9286')
+  .toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+// Bootloader bloqueado y arranque verificado (EXIGIR_ARRANQUE=0 lo desactiva).
+const EXIGIR_ARRANQUE = process.env.EXIGIR_ARRANQUE !== '0';
+// Raíces de Key Attestation de Google (SPKI), sacadas de android.googleapis.com/attestation/root:
+// la RSA (la misma clave en todas sus versiones) y la ECDSA "Key Attestation CA1".
+const RAICES = new Set([
+  'MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAr7bHgiuxpwHsK7Qui8xUFmOr75gvMsd/dTEDDJdSSxtf6An7xyqpRR90PL2abxM1dEqlXnf2tqw1Ne4Xwl5jlRfdnJLmN0pTy/4lj4/7tv0Sk3iiKkypnEUtR6WfMgH0QZfKHM1+di+y9TFRtv6y//0rb+T+W8a9nsNL/ggjnar86461qO0rOs2cXjp3kOG1FEJ5MVmFmBGtnrKpa73XpXyTqRxB/M0n1n/W9nGqC4FSYa04T6N5RIZGBN2z2MT5IKGbFlbC8UrW0DxW7AYImQQcHtGl/m00QLVWutHQoVJYnFPlXTcHYvASLu+RhhsbDmxMgJJ0mcDpvsC4PjvB+TxywElgS70vE0XmLD+OJtvsBslHZvPBKCOdT0MS+tgSOIfga+z1Z1g7+DVagf7quvmag8jfPioyKvxnK/EgsTUVi2ghzq8wm27ud/mIM7AY2qEORR8Go3TVB4HzWQgpZrt3i5MIlCaY504LzSRiigHCzAPlHws+W0rB5N+er5/2pJKnfBSDiCiFAVtCLOZ7gLiMm0jhO2B6tUXHI/+MRPjy02i59lINMRRev56GKtcd9qO/0kUJWdZTdA2XoS82ixPvZtXQpUpuL12ab+9EaDK8Z4RHJYYfCT3Q5vNAXaiWQ+8PTWm2QgBR/bkwSWc+NpUFgNPN9PvQi8WEg5UmAGMCAwEAAQ==',
+  'MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEI9ojcU7fPlsFCjxy6IRqzgeOoK0b+YsV9FPQywiyw8EQRTkJ9u3qwfnI4DGoSLlBqClTXJfgfCcZvs60FikNMHnu4fkRzObfgDkU2KNXezT9/RQ+XvNslxPHrHCowhGr',
+]);
+let clave = { k: '', v: 0 };          // k = clave del JSON, v = versión (cambia al rotarla)
+try { clave = JSON.parse(fs.readFileSync(CLAVE_FILE, 'utf8')); } catch (e) {}
+let registros = {};                    // id -> { t: token HMAC del dispositivo (hex), ts }
+try { registros = JSON.parse(fs.readFileSync(REGISTROS_FILE, 'utf8')); } catch (e) {}
+const retos = new Map();               // reto (hex) -> caduca
+let revocados = null;                  // Set de números de serie revocados por Google (null = sin lista aún)
+
+// modo 0o600 para los archivos con secretos (clave y tokens).
+function guardarAtomico(file, obj, modo) {
+  try { fs.writeFileSync(file + '.tmp', JSON.stringify(obj), modo ? { mode: modo } : undefined); fs.renameSync(file + '.tmp', file); }
   catch (e) { console.error('No se pudo guardar', file, e.message); }
 }
 
@@ -97,10 +125,117 @@ setInterval(() => {
   for (const [k, c] of cont) if (c.hasta <= ahora) cont.delete(k);
   for (const [k, t] of nonces) if (t <= ahora) nonces.delete(k);
   for (const [k, t] of ipsFuera) if (t <= ahora) ipsFuera.delete(k);
+  for (const [k, t] of retos) if (t <= ahora) retos.delete(k);
 }, 10 * 60 * 1000).unref();
 
-function firmaEsperada(accion, id, ts, nonce) {
-  return crypto.createHmac('sha256', APP_KEY).update(accion + '\n' + id + '\n' + ts + '\n' + nonce).digest();
+function firmaEsperada(accion, id, ts, nonce, k = APP_KEY) {
+  return crypto.createHmac('sha256', k).update(accion + '\n' + id + '\n' + ts + '\n' + nonce).digest();
+}
+
+// ---- Key Attestation (lectura DER mínima, sin dependencias) --------------------
+function tlv(b, p) {
+  const t0 = b[p++];
+  let num = t0 & 0x1f;
+  if (num === 0x1f) { num = 0; let c; do { c = b[p++]; num = num * 128 + (c & 0x7f); } while (c & 0x80); }
+  let len = b[p++];
+  if (len & 0x80) { const n = len & 0x7f; len = 0; for (let i = 0; i < n; i++) len = len * 256 + b[p++]; }
+  return { cls: t0 >> 6, num, start: p, end: p + len };
+}
+function hijos(b, t) {
+  const out = [];
+  for (let p = t.start; p < t.end;) { const h = tlv(b, p); out.push(h); p = h.end; }
+  return out;
+}
+function entero(b, t) { let v = 0; for (let i = t.start; i < t.end; i++) v = v * 256 + b[i]; return v; }
+// Campo [num] EXPLICIT de una AuthorizationList: devuelve su valor interior.
+function campo(b, lista, num) {
+  const t = hijos(b, lista).find((h) => h.cls === 2 && h.num === num);
+  return t ? hijos(b, t)[0] : null;
+}
+// Extensión KeyDescription (OID 1.3.6.1.4.1.11129.2.1.17) del certificado de la clave.
+const OID_ATESTACION = Buffer.from('060a2b06010401d679020111', 'hex');
+function leerAtestacion(der) {
+  try {
+    const i = der.indexOf(OID_ATESTACION);
+    if (i < 0) return null;
+    let t = tlv(der, i + OID_ATESTACION.length);
+    if (t.cls === 0 && t.num === 1) t = tlv(der, t.end);          // BOOLEAN "critical"
+    const c = hijos(der, tlv(der, t.start));                       // KeyDescription
+    const sw = c[6], hw = c[7];
+    const a = { nivel: entero(der, c[1]), reto: der.subarray(c[4].start, c[4].end), paquetes: [], firmas: [] };
+    const app = campo(der, sw, 709) || campo(der, hw, 709);        // attestationApplicationId
+    if (app) {
+      const [pk, dg] = hijos(der, tlv(der, app.start));
+      a.paquetes = hijos(der, pk).map((p) => { const n = hijos(der, p)[0]; return der.subarray(n.start, n.end).toString('utf8'); });
+      a.firmas = hijos(der, dg).map((d) => der.subarray(d.start, d.end).toString('hex'));
+    }
+    const rot = campo(der, hw, 704);                               // rootOfTrust
+    if (rot) { const r = hijos(der, rot); a.bloqueado = der[r[1].start] !== 0; a.arranque = entero(der, r[2]); }
+    return a;
+  } catch (e) { return null; }
+}
+/** Comprueba la cadena del chip. Devuelve { ok, pub } o { motivo }. */
+function verificarCadena(cadena, reto) {
+  if (!crypto.X509Certificate) return { motivo: 'Node sin X509 (actualiza Node)' };
+  if (!Array.isArray(cadena) || cadena.length < 2 || cadena.length > 10) return { motivo: 'cadena' };
+  let certs;
+  try {
+    certs = cadena.map((c) => new crypto.X509Certificate(Buffer.from(String(c), 'base64')));
+    for (let i = 0; i < certs.length - 1; i++) {
+      if (!certs[i].checkIssued(certs[i + 1]) || !certs[i].verify(certs[i + 1].publicKey)) return { motivo: 'firma de la cadena' };
+    }
+    const raiz = certs[certs.length - 1].publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+    if (!RAICES.has(raiz)) return { motivo: 'la raíz no es de Google' };
+  } catch (e) { return { motivo: 'cadena ilegible' }; }
+  if (revocados && certs.some((c) => revocados.has(c.serialNumber.toLowerCase().replace(/^0+/, '')))) return { motivo: 'certificado revocado' };
+  const a = leerAtestacion(certs[0].raw);
+  if (!a) return { motivo: 'sin atestación' };
+  if (a.nivel < 1) return { motivo: 'atestación por software (sin chip)' };
+  if (!a.reto.equals(Buffer.from(reto, 'hex'))) return { motivo: 'reto distinto' };
+  if (!a.paquetes.includes(APP_PAQUETE) || !a.firmas.some((f) => APP_FIRMAS.includes(f))) return { motivo: 'no es la app original' };
+  if (EXIGIR_ARRANQUE && !(a.bloqueado && a.arranque === 0)) return { motivo: 'bootloader abierto o arranque no verificado' };
+  if (certs[0].publicKey.asymmetricKeyType !== 'rsa') return { motivo: 'la clave no es RSA' };
+  return { ok: true, pub: certs[0].publicKey };
+}
+// ponytail: si Google no responde, se sigue con la última lista (o sin lista al arrancar).
+function cargarRevocados() {
+  https.get('https://android.googleapis.com/attestation/status', (r) => {
+    let d = ''; r.on('data', (c) => { d += c; });
+    r.on('end', () => { try { revocados = new Set(Object.keys(JSON.parse(d).entries || {})); } catch (e) {} });
+  }).on('error', () => {});
+}
+
+function decidirReto(ip, ahora) {
+  if (contar('reto:' + ip, 3600 * 1000, ahora) > 60) return [429, { error: 'espera' }];
+  const reto = crypto.randomBytes(32).toString('hex');
+  retos.set(reto, ahora + VENTANA_MS);
+  return [200, { reto }];
+}
+
+/** b = { id, reto, cadena:[base64 DER] }. Devuelve la clave y un token, cifrados para ese chip. */
+function decidirRegistro(b, ip, ahora) {
+  if ((ipsFuera.get(ip) || 0) > ahora) return [429, { error: 'espera' }];
+  if (!clave.k) return [503, { error: 'sin clave' }];
+  if (!b || !idValido(b.id) || typeof b.reto !== 'string') return [400, { error: 'peticion' }];
+  if (contar('reg:' + ip, 3600 * 1000, ahora) > 30) return [429, { error: 'espera' }];
+  const caduca = retos.get(b.reto);
+  if (!caduca || caduca < ahora) return [401, { error: 'reto' }];
+  retos.delete(b.reto);                                   // un reto sólo sirve una vez
+  if (bloqueado(b.id, ahora)) return [403, { error: 'bloqueado' }];
+  const v = verificarCadena(b.cadena, b.reto);
+  if (!v.ok) {
+    anotar(b.id, 'firmasMalas', ip);
+    console.log('Registro rechazado', b.id, ip, v.motivo);
+    return [401, { error: 'atestacion' }];
+  }
+  // ponytail: quien registre el id de otro con un móvil válido le cambia el token (el otro
+  // se vuelve a registrar solo); para evitarlo, el id tendría que salir del propio chip.
+  const t = crypto.randomBytes(32).toString('hex');
+  registros[b.id] = { t, ts: ahora };
+  guardarAtomico(REGISTROS_FILE, registros, 0o600);
+  const sobre = crypto.publicEncrypt({ key: v.pub, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha1' },
+    Buffer.from(JSON.stringify({ p: clave.k, t, v: clave.v }), 'utf8'));
+  return [200, { sobre: sobre.toString('base64') }];
 }
 
 /**
@@ -109,17 +244,23 @@ function firmaEsperada(accion, id, ts, nonce) {
  */
 function decidirConfig(h, ip, ahora) {
   if ((ipsFuera.get(ip) || 0) > ahora) return [429, { error: 'espera' }];
-  if (!APP_KEY.length || !config.data) return [503, { error: 'sin config' }];
+  if (!config.data) return [503, { error: 'sin config' }];
   const id = h['x-id'], ts = parseInt(h['x-ts'], 10), nonce = h['x-nonce'] || '', sig = h['x-sig'] || '';
   if (!idValido(id) || !/^[0-9a-f]{16,64}$/.test(nonce) || !/^[0-9a-f]{64}$/.test(sig)) {
     return [400, { error: 'peticion' }];
   }
   // Reloj del móvil mal: se devuelve la hora del servidor para que la app corrija y reintente.
   if (!(Math.abs(ahora - ts) <= VENTANA_MS)) return [401, { error: 'hora', now: ahora }];
-  if (!crypto.timingSafeEqual(firmaEsperada('config', id, ts, nonce), Buffer.from(sig, 'hex'))) {
+  // Firma con el token que recibió el dispositivo al registrarse (Key Attestation).
+  // APP_KEY es la firma vieja (clave dentro del APK): sólo mientras quede alguna app antigua.
+  const reg = registros[id];
+  const k = reg ? Buffer.from(reg.t, 'hex') : APP_KEY;
+  if (!k.length) return [401, { error: 'registro', now: ahora }];
+  if (!crypto.timingSafeEqual(firmaEsperada('config', id, ts, nonce, k), Buffer.from(sig, 'hex'))) {
     anotar(id, 'firmasMalas', ip);
     if (contar('fm:' + ip, 10 * 60 * 1000, ahora) > LIM_FIRMA_MALA) ipsFuera.set(ip, ahora + 3600 * 1000);
-    return [401, { error: 'firma', now: ahora }];
+    // Sin registro, la app debe registrarse (p. ej. VPS reinstalada o token perdido).
+    return [401, { error: reg ? 'firma' : 'registro', now: ahora }];
   }
   if (nonces.has(nonce)) return [401, { error: 'repetida', now: ahora }];
   nonces.set(nonce, ahora + 2 * VENTANA_MS);
@@ -134,17 +275,21 @@ function decidirConfig(h, ip, ahora) {
 }
 
 /**
- * Publicación desde el Gen. b = { data, ts, sig } con sig = ECDSA-SHA256 (DER, base64)
- * de "upload\n" + ts + "\n" + sha256hex(data). Devuelve [codigo, cuerpo].
+ * Publicación desde el Gen. b = { data, ts, sig, clave? } con sig = ECDSA-SHA256 (DER, base64)
+ * de "upload\n" + ts + "\n" + sha256hex(data) [+ "\n" + sha256hex(clave)]. La clave del JSON
+ * viaja con el JSON cifrado con ella, así nunca quedan desparejados. Devuelve [codigo, cuerpo].
  */
 function decidirUpload(b, ip, ahora) {
   if ((ipsFuera.get(ip) || 0) > ahora) return [429, { error: 'espera' }];
   if (!PUBLISH_KEYS.length) return [503, { error: 'sin claves de publicacion' }];
   if (!b || typeof b.data !== 'string' || typeof b.sig !== 'string') return [400, { error: 'peticion' }];
+  const conClave = typeof b.clave === 'string';
+  if (conClave && !/^[\x21-\x7e]{8,64}$/.test(b.clave)) return [400, { error: 'clave: 8 a 64 caracteres sin espacios' }];
   const ts = parseInt(b.ts, 10);
   if (!(Math.abs(ahora - ts) <= VENTANA_MS)) return [401, { error: 'hora', now: ahora }];
-  const hash = crypto.createHash('sha256').update(b.data, 'utf8').digest('hex');
-  const msg = Buffer.from('upload\n' + ts + '\n' + hash, 'utf8');
+  const sha = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+  const hash = sha(b.data);
+  const msg = Buffer.from('upload\n' + ts + '\n' + hash + (conClave ? '\n' + sha(b.clave) : ''), 'utf8');
   let sig;
   try { sig = Buffer.from(b.sig, 'base64'); } catch (e) { return [400, { error: 'peticion' }]; }
   const ok = PUBLISH_KEYS.some((k) => { try { return crypto.verify('sha256', msg, k, sig); } catch (e) { return false; } });
@@ -161,7 +306,9 @@ function decidirUpload(b, ip, ahora) {
   if (config.data) guardarAtomico(CONFIG_FILE.replace(/\.json$/, '') + '.prev.json', config);
   config = { ver: ahora, data, pub_ts: ts };
   guardarAtomico(CONFIG_FILE, config);
-  return [200, { ok: true, ver: config.ver, bytes: data.length }];
+  // Clave nueva: las apps ven otra versión (X-Kv) y se vuelven a registrar para recibirla.
+  if (conClave && b.clave !== clave.k) { clave = { k: b.clave, v: ahora }; guardarAtomico(CLAVE_FILE, clave, 0o600); }
+  return [200, { ok: true, ver: config.ver, bytes: data.length, clave_v: clave.v }];
 }
 
 // ---- Almacen (device_id -> registro) --------------------------------------
@@ -314,24 +461,36 @@ const server = http.createServer(async (req, res) => {
     return enviarJson(res, 200, resp);
   }
 
-  // JSON de servidores, sólo a la app con petición firmada.
-  if (ruta === '/config' && req.method === 'GET') {
-    // Caddy sólo deja pasar conexiones de Cloudflare, así que CF-Connecting-IP es fiable aquí.
-    const ip = req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '?';
-    const [code, cuerpo] = decidirConfig(req.headers, ip, Date.now());
-    if (code !== 200) return enviarJson(res, code, cuerpo);
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store',
-      'X-Ver': String(config.ver), 'Content-Length': Buffer.byteLength(cuerpo) });
-    return res.end(cuerpo);
-  }
+  // Las rutas del JSON y del registro llegan SIEMPRE por Cloudflare -> Caddy -> 127.0.0.1.
+  // Si alguien pega directo al puerto 48817 (saltándose Cloudflare), no vienen de localhost:
+  // se rechazan. Así no se puede falsificar CF-Connecting-IP para esquivar límites ni baneos,
+  // y el puerto abierto sólo expone las rutas del tiempo (como ya hacía el diseño original).
+  const porCaddy = /^(::ffff:)?127\.0\.0\.1$|^::1$/.test(req.socket.remoteAddress || '');
+  const RUTAS_JSON = { '/config': 1, '/reto': 1, '/registro': 1, '/upload': 1 };
+  if (RUTAS_JSON[ruta]) {
+    if (!porCaddy) return enviarJson(res, 404, { error: 'ruta' });   // como si no existiera
+    const ip = req.headers['cf-connecting-ip'] || '?';               // fiable: viene de Caddy
 
-  // Publicación del JSON desde el Gen (firmada con su clave del Keystore).
-  if (ruta === '/upload' && req.method === 'POST') {
-    const ip = req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '?';
-    const b = await leerCuerpo(req, 20 * 1024 * 1024);
-    const [code, cuerpo] = decidirUpload(b, ip, Date.now());
-    if (code === 200) console.log('JSON publicado desde el Gen:', cuerpo.bytes, 'bytes, ver', cuerpo.ver);
-    return enviarJson(res, code, cuerpo);
+    if (ruta === '/config' && req.method === 'GET') {
+      const [code, cuerpo] = decidirConfig(req.headers, ip, Date.now());
+      if (code !== 200) return enviarJson(res, code, cuerpo);
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store',
+        'X-Ver': String(config.ver), 'X-Kv': String(clave.v), 'Content-Length': Buffer.byteLength(cuerpo) });
+      return res.end(cuerpo);
+    }
+    // Key Attestation: reto de un solo uso y registro del dispositivo (devuelve la clave).
+    if (ruta === '/reto' && req.method === 'GET') {
+      return enviarJson(res, ...decidirReto(ip, Date.now()));
+    }
+    if (ruta === '/registro' && req.method === 'POST') {
+      return enviarJson(res, ...decidirRegistro(await leerCuerpo(req, 30000), ip, Date.now()));
+    }
+    // Publicación del JSON desde el Gen (firmada con su clave del Keystore).
+    if (ruta === '/upload' && req.method === 'POST') {
+      const [code, cuerpo] = decidirUpload(await leerCuerpo(req, 20 * 1024 * 1024), ip, Date.now());
+      if (code === 200) console.log('JSON publicado desde el Gen:', cuerpo.bytes, 'bytes, ver', cuerpo.ver);
+      return enviarJson(res, code, cuerpo);
+    }
   }
 
   // Administración: SOLO desde el propio VPS (curl a 127.0.0.1, sin pasar por Caddy).
@@ -466,6 +625,37 @@ if (process.argv.includes('--selftest')) {
   c.subeRepetida = sube(cifrado, T) === 409;
   c.subeOtraClave = sube(cifrado, T + 1, crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey) === 401;
   c.subeEnClaro = sube('{"Servers":[' + ' '.repeat(200) + ']}', T + 2) === 422;
+  // Publicar con clave nueva: la firma cubre también la clave.
+  const subeClave = (k, ts, firmarCon = k) => {
+    const sha = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+    const sig = crypto.sign('sha256', Buffer.from('upload\n' + ts + '\n' + sha(cifrado) + '\n' + sha(firmarCon)), par.privateKey).toString('base64');
+    return decidirUpload({ data: cifrado, ts, sig, clave: k }, '2.2.2.2', T)[0];
+  };
+  c.subeClaveCambiada = subeClave('otra-clave-123', T + 4, 'clave-falsa-99') === 401 && clave.k !== 'otra-clave-123';
+  c.subeConClave = subeClave('clave-de-prueba', T + 5) === 200 && clave.k === 'clave-de-prueba' && clave.v === T;
+  // Registro (la cadena real del chip se prueba con el móvil; aquí se simula) y firma con token.
+  const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  verificarCadena = (cad) => (cad === 'buena' ? { ok: true, pub: rsa.publicKey } : { motivo: 'prueba' });
+  const reto1 = decidirReto('3.3.3.3', T)[1].reto;
+  const rg = decidirRegistro({ id: 'disp0001', reto: reto1, cadena: 'buena' }, '3.3.3.3', T);
+  let sob = {};
+  try {
+    sob = JSON.parse(crypto.privateDecrypt({ key: rsa.privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha1' },
+      Buffer.from(rg[1].sobre, 'base64')).toString('utf8'));
+  } catch (e) {}
+  c.registroOk = rg[0] === 200 && sob.p === 'clave-de-prueba' && sob.v === T && /^[0-9a-f]{64}$/.test(sob.t || '');
+  c.retoUnaVez = decidirRegistro({ id: 'disp0001', reto: reto1, cadena: 'buena' }, '3.3.3.3', T)[0] === 401;
+  c.cadenaMala = decidirRegistro({ id: 'disp0002', reto: decidirReto('3.3.3.3', T)[1].reto, cadena: 'mala' }, '3.3.3.3', T)[0] === 401;
+  const conToken = (id, k) => {
+    const nonce = (n++).toString(16).padStart(16, '0');
+    return decidirConfig({ 'x-id': id, 'x-ts': String(T), 'x-nonce': nonce, 'x-sig': firmaEsperada('config', id, T, nonce, k).toString('hex') }, '4.4.4.4', T);
+  };
+  c.configConToken = conToken('disp0001', Buffer.from(sob.t || '00', 'hex'))[0] === 200;
+  c.registradoSinToken = conToken('disp0001', APP_KEY)[0] === 401;
+  const appKeyVieja = APP_KEY; APP_KEY = Buffer.alloc(0);
+  const r2 = conToken('nuevo001', Buffer.alloc(32, 1));
+  c.pideRegistro = r2[0] === 401 && r2[1].error === 'registro';
+  APP_KEY = appKeyVieja;
   guardarAtomico = guardar;
   const todo = okGanado && okGastado && okDedupe && okSaldo && Object.values(c).every(Boolean);
   if (todo) { console.log('selftest OK'); process.exit(0); }
@@ -473,5 +663,7 @@ if (process.argv.includes('--selftest')) {
 }
 
 cargarKeysAdmob();
+cargarRevocados();
+setInterval(cargarRevocados, 6 * 3600 * 1000).unref();
 if (PEER_URL && SYNC_SECRET) setInterval(sincronizarConPeer, SYNC_EVERY_MS);
 server.listen(PORT, () => console.log('ConnectionVPN tiempo escuchando en :' + PORT + (PEER_URL ? ' (peer ' + PEER_URL + ')' : '')));
