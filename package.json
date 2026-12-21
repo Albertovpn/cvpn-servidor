@@ -1,0 +1,12 @@
+{
+  "name": "connectionvpn-tiempo",
+  "version": "1.0.0",
+  "description": "Servidor de saldo de tiempo de ConnectionVPN con verificacion server-side de recompensas AdMob.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
