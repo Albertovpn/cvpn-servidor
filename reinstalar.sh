@@ -124,8 +124,16 @@ if [ "$ROL" = principal ]; then
 }
 
 # Servidor de tiempo + SSV de AdMob (nube GRIS en Cloudflare, Let's Encrypt propio).
+# Al ser gris (directo), NO debe servir las rutas del JSON/registro: ésas sólo deben
+# entrar por Cloudflare (bloque de abajo). Si no, se saltaría Cloudflare por este dominio.
 $DOMINIO_TIEMPO {
-    reverse_proxy 127.0.0.1:$PUERTO
+    @json path /config /upload /reto /registro
+    handle @json {
+        respond 404
+    }
+    handle {
+        reverse_proxy 127.0.0.1:$PUERTO
+    }
 }
 
 # BEGIN cvpn-config
