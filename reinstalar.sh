@@ -48,7 +48,8 @@ node --version
 echo ">> [2/6] Archivos del servidor en $DESTINO"
 mkdir -p "$DESTINO"
 cp server.js package.json "$DESTINO"/
-install -m 700 cvpn-gen /usr/local/bin/cvpn-gen
+# cp+chmod y no "install": algunos paneles VPN sustituyen /usr/bin/install por su propio programa.
+cp cvpn-gen /usr/local/bin/cvpn-gen && chmod 700 /usr/local/bin/cvpn-gen
 for f in store.json config.json config.prev.json bloqueos.json; do
   # Sólo si no hay ya uno (no se pisa lo que tenga una VPS que sigue viva).
   if [ -f "respaldo/$ROL/$f" ] && [ ! -f "$DESTINO/$f" ]; then cp "respaldo/$ROL/$f" "$DESTINO/$f"; echo "   restaurado $f"; fi
@@ -104,9 +105,10 @@ if [ "$ROL" = principal ]; then
   fi
   [ -f respaldo/cf-origin/origin.pem ] && [ -f respaldo/cf-origin/origin.key ] \
     || { echo "FALTA respaldo/cf-origin/origin.pem y origin.key"; exit 1; }
-  install -d -m 750 -o root -g caddy /etc/caddy/cf-origin
-  install -m 640 -o root -g caddy respaldo/cf-origin/origin.pem /etc/caddy/cf-origin/origin.pem
-  install -m 640 -o root -g caddy respaldo/cf-origin/origin.key /etc/caddy/cf-origin/origin.key
+  mkdir -p /etc/caddy/cf-origin
+  cp respaldo/cf-origin/origin.pem respaldo/cf-origin/origin.key /etc/caddy/cf-origin/
+  chown -R root:caddy /etc/caddy/cf-origin
+  chmod 750 /etc/caddy/cf-origin && chmod 640 /etc/caddy/cf-origin/origin.pem /etc/caddy/cf-origin/origin.key
   sed -i 's/\r$//' /etc/caddy/cf-origin/origin.pem /etc/caddy/cf-origin/origin.key
   IPS=$( (curl -fsS https://www.cloudflare.com/ips-v4; echo; curl -fsS https://www.cloudflare.com/ips-v6) | tr -s '\n ' ' ')
   [ "$(echo $IPS | wc -w)" -ge 10 ] || { echo "No se pudo bajar la lista de IPs de Cloudflare"; exit 1; }
