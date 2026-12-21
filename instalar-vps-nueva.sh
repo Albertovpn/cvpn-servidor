@@ -18,7 +18,8 @@ DIR=/root/cvpn-instalar
 command -v curl >/dev/null && command -v openssl >/dev/null && command -v tar >/dev/null \
   || { apt-get update && apt-get install -y curl openssl tar; }
 
-mkdir -p "$DIR/respaldo" && cd "$DIR"
+umask 077   # los secretos descifrados solo los lee root
+mkdir -p "$DIR/respaldo" && chmod 700 "$DIR" && cd "$DIR"
 echo ">> Descargando archivos del repositorio"
 for f in server.js package.json cvpn-gen reinstalar.sh secretos.enc; do
   curl -fsSL "$REPO/$f" -o "$f"
@@ -29,10 +30,11 @@ if [ -z "$CVPN_CLAVE" ]; then
   read -rsp "Clave de respaldo: " CVPN_CLAVE </dev/tty; echo
 fi
 export CVPN_CLAVE
-openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -a -pass env:CVPN_CLAVE -in secretos.enc | tar xz -C respaldo \
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -a -pass env:CVPN_CLAVE -in secretos.enc | tar xz --no-same-permissions -C respaldo \
   || { echo "Clave de respaldo incorrecta (o secretos.enc dañado)."; exit 1; }
 unset CVPN_CLAVE
 
 sed -i 's/\r$//' reinstalar.sh cvpn-gen respaldo/secretos.env
+umask 022   # lo normal para instalar (Caddy y el servicio tienen que leer sus archivos)
 bash reinstalar.sh "$ROL"
 echo "   Los secretos descifrados quedan en $DIR/respaldo (no se borran solos)."
