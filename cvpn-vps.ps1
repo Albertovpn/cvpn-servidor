@@ -79,7 +79,8 @@ if ($Accion -eq 'subir') {
     }
     if (-not (Test-Path "$cf\clave-respaldo.txt")) { Write-Host '   (sin clave-respaldo.txt: no se sube secretos.enc)'; return }
     $clave = (Get-Content "$cf\clave-respaldo.txt" -Raw).Trim()
-    if ($clave.Length -lt 20) { throw 'La clave de respaldo debe tener 20 caracteres o más' }
+    # El usuario eligió una clave corta asumiendo el riesgo (secretos.enc es público).
+    if ($clave.Length -lt 20) { Write-Host '   AVISO: clave de respaldo corta; secretos.enc es público y se puede atacar sin límite.' -ForegroundColor Yellow }
     # tar.gz de secretos.env + cf-origin, cifrado como "openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -a".
     $tgz = Join-Path $env:TEMP 'cvpn-sec.tgz'
     tar -czf $tgz -C $resp secretos.env cf-origin
