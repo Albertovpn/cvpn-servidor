@@ -51,6 +51,9 @@ const VENTANA_MS = 5 * 60 * 1000;   // margen de reloj aceptado (+-5 min)
 const LIM_DISP_HORA = parseInt(process.env.LIM_DISP_HORA || '30', 10);
 const LIM_DISP_DIA = parseInt(process.env.LIM_DISP_DIA || '300', 10);
 const LIM_IP_HORA = parseInt(process.env.LIM_IP_HORA || '1000', 10);  // IP compartida (CGNAT / VPN)
+// El tiempo se reporta cada 60 s mientras el túnel está conectado (+ arranque y onResume):
+// un uso normal hace <= ~70 peticiones/hora, así que el límite va holgado por encima.
+const LIM_TIEMPO_HORA = parseInt(process.env.LIM_TIEMPO_HORA || '240', 10);
 const LIM_FIRMA_MALA = 20;                       // firmas malas por IP en 10 min -> IP fuera 1 h
 
 // Claves públicas del Gen (base64 SPKI, separadas por comas): sólo un JSON firmado por
@@ -239,38 +242,57 @@ function decidirRegistro(b, ip, ahora) {
 }
 
 /**
- * Decide qué responder a una petición de /config. Devuelve [codigo, cuerpo].
- * Separado del servidor HTTP para poder probarlo en --selftest.
+ * Autenticación compartida de las peticiones firmadas por el dispositivo (/config,
+ * /consumir, /saldo). Comprueba formato, reloj, firma HMAC con el token de Key
+ * Attestation (o APP_KEY mientras queden apps viejas), repetición de nonce, bloqueo
+ * y límites por id/IP. Devuelve { ok:true, id } o { code, cuerpo } con el rechazo.
+ *
+ * La "accion" entra en la firma, así una firma de /config no sirve para /consumir
+ * ni al revés. limHora es el tope de peticiones/hora por dispositivo para esa acción.
+ * limIp es el tope por IP (0 = sin tope): se deja en 0 para el tiempo, porque miles de
+ * usuarios móviles comparten una misma IP de operador (CGNAT) y ahí el tope por IP
+ * castigaría a usuarios legítimos; la firma por dispositivo y limHora ya los protegen.
  */
-function decidirConfig(h, ip, ahora) {
-  if ((ipsFuera.get(ip) || 0) > ahora) return [429, { error: 'espera' }];
-  if (!config.data) return [503, { error: 'sin config' }];
+function autenticar(accion, h, ip, ahora, limHora, limIp) {
+  if ((ipsFuera.get(ip) || 0) > ahora) return { code: 429, cuerpo: { error: 'espera' } };
   const id = h['x-id'], ts = parseInt(h['x-ts'], 10), nonce = h['x-nonce'] || '', sig = h['x-sig'] || '';
   if (!idValido(id) || !/^[0-9a-f]{16,64}$/.test(nonce) || !/^[0-9a-f]{64}$/.test(sig)) {
-    return [400, { error: 'peticion' }];
+    return { code: 400, cuerpo: { error: 'peticion' } };
   }
   // Reloj del móvil mal: se devuelve la hora del servidor para que la app corrija y reintente.
-  if (!(Math.abs(ahora - ts) <= VENTANA_MS)) return [401, { error: 'hora', now: ahora }];
+  if (!(Math.abs(ahora - ts) <= VENTANA_MS)) return { code: 401, cuerpo: { error: 'hora', now: ahora } };
   // Firma con el token que recibió el dispositivo al registrarse (Key Attestation).
   // APP_KEY es la firma vieja (clave dentro del APK): sólo mientras quede alguna app antigua.
   const reg = registros[id];
   const k = reg ? Buffer.from(reg.t, 'hex') : APP_KEY;
-  if (!k.length) return [401, { error: 'registro', now: ahora }];
-  if (!crypto.timingSafeEqual(firmaEsperada('config', id, ts, nonce, k), Buffer.from(sig, 'hex'))) {
+  if (!k.length) return { code: 401, cuerpo: { error: 'registro', now: ahora } };
+  if (!crypto.timingSafeEqual(firmaEsperada(accion, id, ts, nonce, k), Buffer.from(sig, 'hex'))) {
     anotar(id, 'firmasMalas', ip);
     if (contar('fm:' + ip, 10 * 60 * 1000, ahora) > LIM_FIRMA_MALA) ipsFuera.set(ip, ahora + 3600 * 1000);
     // Sin registro, la app debe registrarse (p. ej. VPS reinstalada o token perdido).
-    return [401, { error: reg ? 'firma' : 'registro', now: ahora }];
+    return { code: 401, cuerpo: { error: reg ? 'firma' : 'registro', now: ahora } };
   }
-  if (nonces.has(nonce)) return [401, { error: 'repetida', now: ahora }];
+  if (nonces.has(nonce)) return { code: 401, cuerpo: { error: 'repetida', now: ahora } };
   nonces.set(nonce, ahora + 2 * VENTANA_MS);
-  if (bloqueado(id, ahora)) return [403, { error: 'bloqueado' }];
-  if (contar('h:' + id, 3600 * 1000, ahora) > LIM_DISP_HORA
-      || contar('d:' + id, 24 * 3600 * 1000, ahora) > LIM_DISP_DIA
-      || contar('ip:' + ip, 3600 * 1000, ahora) > LIM_IP_HORA) {
-    return [429, { error: 'espera' }];
+  if (bloqueado(id, ahora)) return { code: 403, cuerpo: { error: 'bloqueado' } };
+  if (contar('h:' + accion + ':' + id, 3600 * 1000, ahora) > limHora
+      || (limIp > 0 && contar('ip:' + ip, 3600 * 1000, ahora) > limIp)) {
+    return { code: 429, cuerpo: { error: 'espera' } };
   }
-  anotar(id, 'peticiones', ip);
+  return { ok: true, id };
+}
+
+/**
+ * Decide qué responder a una petición de /config. Devuelve [codigo, cuerpo].
+ * Separado del servidor HTTP para poder probarlo en --selftest.
+ */
+function decidirConfig(h, ip, ahora) {
+  if (!config.data) return [503, { error: 'sin config' }];
+  const a = autenticar('config', h, ip, ahora, LIM_DISP_HORA, LIM_IP_HORA);
+  if (!a.ok) return [a.code, a.cuerpo];
+  // Límite diario propio de /config (el horario y el de IP ya los miró autenticar).
+  if (contar('d:' + a.id, 24 * 3600 * 1000, ahora) > LIM_DISP_DIA) return [429, { error: 'espera' }];
+  anotar(a.id, 'peticiones', ip);
   return [200, config.data];
 }
 
@@ -428,20 +450,28 @@ const server = http.createServer(async (req, res) => {
     return enviarJson(res, 200, { ok: true });          // AdMob solo mira el 200
   }
 
-  // La app pide su saldo.
+  // La app pide su saldo. Firmado con el token del dispositivo (igual que /config):
+  // así nadie consulta ni toca el saldo de otro, y NO se crea entrada en el store para
+  // un id desconocido (antes cualquiera podía inflar el fichero con ids al azar).
   if (ruta === '/saldo' && req.method === 'POST') {
-    const b = await leerCuerpo(req);
-    if (!b || !idValido(b.device_id)) return enviarJson(res, 400, { error: 'device_id invalido' });
-    const r = registro(b.device_id);
-    return enviarJson(res, 200, { saldo_ms: saldoDe(r) });
+    const ip = req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '?';
+    const a = autenticar('saldo', req.headers, ip, Date.now(), LIM_TIEMPO_HORA, 0);
+    if (!a.ok) return enviarJson(res, a.code, a.cuerpo);
+    const r = store[a.id];                 // lectura pura: sin crear registro
+    return enviarJson(res, 200, { saldo_ms: r ? saldoDe(r) : WELCOME_MS });
   }
 
-  // La app informa del tiempo consumido (se acumula en "gastado").
+  // La app informa del tiempo consumido (se acumula en "gastado"). Firmado con el
+  // token del dispositivo: sólo el dueño puede gastar su propio tiempo (antes un
+  // tercero podía poner a cero el saldo de cualquiera) y sólo un dispositivo
+  // autenticado crea entrada en el store.
   if (ruta === '/consumir' && req.method === 'POST') {
+    const ip = req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '?';
+    const a = autenticar('consumir', req.headers, ip, Date.now(), LIM_TIEMPO_HORA, 0);
+    if (!a.ok) return enviarJson(res, a.code, a.cuerpo);
     const b = await leerCuerpo(req);
-    if (!b || !idValido(b.device_id)) return enviarJson(res, 400, { error: 'device_id invalido' });
-    const ms = Math.max(0, Math.min(parseInt(b.ms || 0, 10) || 0, MAX_MS));
-    const r = registro(b.device_id);
+    const ms = Math.max(0, Math.min(parseInt((b && b.ms) || 0, 10) || 0, MAX_MS));
+    const r = registro(a.id);
     r.gastado += ms;
     r.ts = Date.now();
     saveSoon();
@@ -456,7 +486,11 @@ const server = http.createServer(async (req, res) => {
     const b = await leerCuerpo(req, 20 * 1024 * 1024);
     if (b) fusionarTodo(b);
     // El JSON (cientos de KB) sólo viaja si la otra VPS tiene una versión más vieja.
-    const resp = { store, bloqueos, config_ver: config.ver };
+    // Los registros (tokens por dispositivo) se replican para que el failover a la VPS
+    // de respaldo también pueda autenticar el tiempo; sólo la principal atiende /registro.
+    // ponytail: se envían enteros en cada sync (igual que el store); con muchos miles de
+    // usuarios conviene pasar a sync por diferencias / SQLite (upgrade ya anotado arriba).
+    const resp = { store, bloqueos, registros, config_ver: config.ver };
     if (b && (b.config_ver || 0) < config.ver) resp.config = config;
     return enviarJson(res, 200, resp);
   }
@@ -554,6 +588,14 @@ function fusionarTodo(b) {
     }
     if (cambio) guardarAtomico(BLOQUEOS_FILE, bloqueos);
   }
+  if (b.registros) {
+    let cambio = false;
+    for (const id in b.registros) {
+      const o = b.registros[id];
+      if (o && idValido(id) && o.t && (!registros[id] || (o.ts || 0) > (registros[id].ts || 0))) { registros[id] = o; cambio = true; }
+    }
+    if (cambio) guardarAtomico(REGISTROS_FILE, registros, 0o600);
+  }
 }
 
 // Cada SYNC_EVERY_MS: manda nuestro store a la otra VPS y fusiona el suyo.
@@ -563,7 +605,7 @@ function sincronizarConPeer() {
     const url = new URL(PEER_URL + '/sync?secret=' + encodeURIComponent(SYNC_SECRET));
     // Sólo la versión: si la otra VPS tiene un JSON más nuevo nos lo devuelve, y si el
     // nuestro es más nuevo, ella lo pide en su propio ciclo.
-    const body = JSON.stringify({ store, bloqueos, config_ver: config.ver });
+    const body = JSON.stringify({ store, bloqueos, registros, config_ver: config.ver });
     const lib = url.protocol === 'https:' ? https : http;
     const req = lib.request(url, { method: 'POST', timeout: 8000,
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, (res) => {
@@ -656,6 +698,29 @@ if (process.argv.includes('--selftest')) {
   const r2 = conToken('nuevo001', Buffer.alloc(32, 1));
   c.pideRegistro = r2[0] === 401 && r2[1].error === 'registro';
   APP_KEY = appKeyVieja;
+  // /consumir y /saldo: misma firma por dispositivo que /config.
+  const tok = Buffer.from(sob.t || '00', 'hex');
+  const hdr = (accion, id, k) => {
+    const nn = (n++).toString(16).padStart(16, '0');
+    return { 'x-id': id, 'x-ts': String(T), 'x-nonce': nn, 'x-sig': firmaEsperada(accion, id, T, nn, k).toString('hex') };
+  };
+  c.consumirOk = autenticar('consumir', hdr('consumir', 'disp0001', tok), '5.5.5.5', T, LIM_TIEMPO_HORA, 0).ok === true;
+  c.consumirSinFirma = autenticar('consumir', { 'x-id': 'disp0001' }, '5.5.5.5', T, LIM_TIEMPO_HORA, 0).code === 400;
+  // Una firma de /config NO vale para /consumir (la acción entra en la firma).
+  c.accionNoReutilizable = autenticar('consumir', hdr('config', 'disp0001', tok), '5.5.5.5', T, LIM_TIEMPO_HORA, 0).code === 401;
+  // Un id ajeno sin su token no puede gastar tiempo (antes era sabotaje libre).
+  {
+    const old = APP_KEY; APP_KEY = Buffer.alloc(0);
+    const r = autenticar('consumir', hdr('consumir', 'ajeno001', Buffer.alloc(32, 9)), '5.5.5.5', T, LIM_TIEMPO_HORA, 0);
+    APP_KEY = old;
+    c.consumirAjenoFalla = r.code === 401 && r.cuerpo.error === 'registro';
+  }
+  // Los registros (tokens) se fusionan quedándose con el más reciente (failover).
+  registros = {};
+  fusionarTodo({ registros: { dispA001: { t: 'aa', ts: 5 }, dispB001: { t: 'bb', ts: 1 } } });
+  registros.dispB001 = { t: 'local', ts: 10 };          // el local es más nuevo
+  fusionarTodo({ registros: { dispB001: { t: 'bb', ts: 1 } } }); // el viejo no pisa
+  c.regSync = registros.dispA001 && registros.dispA001.t === 'aa' && registros.dispB001.t === 'local';
   guardarAtomico = guardar;
   const todo = okGanado && okGastado && okDedupe && okSaldo && Object.values(c).every(Boolean);
   if (todo) { console.log('selftest OK'); process.exit(0); }
@@ -666,4 +731,8 @@ cargarKeysAdmob();
 cargarRevocados();
 setInterval(cargarRevocados, 6 * 3600 * 1000).unref();
 if (PEER_URL && SYNC_SECRET) setInterval(sincronizarConPeer, SYNC_EVERY_MS);
+// APP_KEY es la clave que iba dentro del APK: cualquiera que la saque de un APK viejo
+// se salta la atestación en /config y /consumir. Es sólo un puente para apps antiguas;
+// en cuanto todos migren, vaciar APP_KEY en el entorno de las dos VPS la cierra.
+if (APP_KEY.length) console.warn('AVISO: APP_KEY está puesta (compatibilidad con apps viejas). Vacíala cuando todos migren.');
 server.listen(PORT, () => console.log('ConnectionVPN tiempo escuchando en :' + PORT + (PEER_URL ? ' (peer ' + PEER_URL + ')' : '')));
