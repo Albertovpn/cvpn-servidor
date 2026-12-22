@@ -356,6 +356,26 @@ function registro(id) {
 function clamp(ms) { return ms < 0 ? 0 : (ms > MAX_MS ? MAX_MS : ms); }
 function saldoDe(r) { return clamp(WELCOME_MS + r.ganado - r.gastado); }
 
+// Sesiones de conexión en curso (device_id -> lastTick en ms, RELOJ DEL SERVIDOR).
+// Transitorio a propósito: NO se guarda en disco ni se sincroniza entre VPS. Así el
+// tiempo lo mide el servidor por su propio reloj (no el cliente): reportar "0 consumido"
+// o no reportar deja de servir para conseguir tiempo infinito. Con afinidad de sesión en
+// Cloudflare los latidos de un móvil caen siempre en la misma VPS; un failover solo cuesta
+// ~un latido de margen (el otro nodo no tiene lastTick y el primer latido allí no cobra).
+const sesiones = new Map();
+const LATIDO_MS = 60 * 1000;        // cada cuánto late el cliente mientras está conectado
+const GRACIA_MS = 3 * LATIDO_MS;    // tope cobrado por latido: ni regala tiempo ni cobra de más tras un hueco
+// Cobra el tiempo transcurrido (reloj del servidor) desde el último latido, topado a la
+// gracia. ponytail: un cliente modificado que late MUY despacio podría infrapagar hasta la
+// gracia por latido; el blindaje fuerte (credenciales de conexión efímeras) es la Fase 2.
+function cobrarSesion(r, id, ahora) {
+  const last = sesiones.get(id);
+  if (last != null) {
+    const delta = Math.min(Math.max(0, ahora - last), GRACIA_MS);
+    if (delta > 0) { r.gastado += delta; r.ts = ahora; }
+  }
+}
+
 // device_id valido: solo letras/numeros/.-_ y longitud razonable (anti-basura).
 function idValido(id) { return typeof id === 'string' && /^[A-Za-z0-9._-]{4,128}$/.test(id); }
 
@@ -476,6 +496,30 @@ const server = http.createServer(async (req, res) => {
     r.ts = Date.now();
     saveSoon();
     return enviarJson(res, 200, { saldo_ms: saldoDe(r) });
+  }
+
+  // Sesión de conexión medida por el SERVIDOR (no por el cliente): /sesion/abrir al
+  // conectar, /sesion/latir cada LATIDO_MS mientras conectado, /sesion/cerrar al
+  // desconectar. El servidor descuenta por SU reloj, así reportar "0 consumido" o no
+  // reportar ya no da tiempo infinito. Firmado con el token del dispositivo (acción
+  // "sesion"); convive con /consumir para apps antiguas. Devuelve el saldo autoritativo.
+  if ((ruta === '/sesion/abrir' || ruta === '/sesion/latir' || ruta === '/sesion/cerrar')
+      && req.method === 'POST') {
+    const ip = req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '?';
+    const a = autenticar('sesion', req.headers, ip, Date.now(), LIM_TIEMPO_HORA, 0);
+    if (!a.ok) return enviarJson(res, a.code, a.cuerpo);
+    const ahora = Date.now();
+    const r = registro(a.id);
+    const latirOcerrar = (ruta !== '/sesion/abrir');
+    if (latirOcerrar) cobrarSesion(r, a.id, ahora);   // cobra lo transcurrido desde el último latido
+    const saldo = saldoDe(r);
+    if (ruta === '/sesion/cerrar' || saldo <= 0) {
+      sesiones.delete(a.id);                          // al cerrar o sin saldo: no hay sesión viva
+    } else {
+      sesiones.set(a.id, ahora);                      // abrir/latir: (re)arranca el reloj de sesión
+    }
+    if (latirOcerrar) saveSoon();                     // abrir no cambia el store
+    return enviarJson(res, 200, { saldo_ms: saldo, cortar: saldo <= 0, intervalo_ms: LATIDO_MS });
   }
 
   // Sincronizacion entre las dos VPS (protegida por SYNC_SECRET).
@@ -722,6 +766,17 @@ if (process.argv.includes('--selftest')) {
   fusionarTodo({ registros: { dispB001: { t: 'bb', ts: 1 } } }); // el viejo no pisa
   c.regSync = registros.dispA001 && registros.dispA001.t === 'aa' && registros.dispB001.t === 'local';
   guardarAtomico = guardar;
+  // Sesión medida por el servidor: cobra por SU reloj, con tope de gracia por latido.
+  store = {}; sesiones.clear();
+  const sr = registro('sesion01');
+  sesiones.set('sesion01', T);
+  cobrarSesion(sr, 'sesion01', T + 30_000); sesiones.set('sesion01', T + 30_000);   // latido normal de 30 s
+  c.sesionCobra30 = sr.gastado === 30_000;
+  cobrarSesion(sr, 'sesion01', T + 30_000 + 10 * 60_000);                           // hueco de 10 min -> tope gracia
+  c.sesionTopeGracia = sr.gastado === 30_000 + GRACIA_MS;
+  const sr2 = registro('sesion02');
+  cobrarSesion(sr2, 'sesion02', T);                                                 // sin apertura previa: no cobra
+  c.sesionSinApertura = sr2.gastado === 0;
   const todo = okGanado && okGastado && okDedupe && okSaldo && Object.values(c).every(Boolean);
   if (todo) { console.log('selftest OK'); process.exit(0); }
   console.error('selftest FALLO', { r, okGanado, okGastado, okDedupe, okSaldo, c }); process.exit(1);
