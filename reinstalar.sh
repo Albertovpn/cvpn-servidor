@@ -35,7 +35,7 @@ esac
 [ -f respaldo/secretos.env ] || { echo "FALTA respaldo/secretos.env (haz antes: cvpn-vps.ps1 respaldar)"; exit 1; }
 # shellcheck disable=SC1091
 . respaldo/secretos.env
-[ -n "$SYNC_SECRET" ] && [ -n "$APP_KEY" ] || { echo "secretos.env incompleto (SYNC_SECRET / APP_KEY)"; exit 1; }
+[ -n "$SYNC_SECRET" ] || { echo "secretos.env incompleto (falta SYNC_SECRET)"; exit 1; }
 
 echo ">> [1/6] Node.js"
 if ! command -v node >/dev/null 2>&1; then
@@ -82,7 +82,9 @@ EOF
 D=/etc/systemd/system/cvpn-tiempo.service.d
 mkdir -p "$D" && chmod 700 "$D"
 printf '[Service]\nEnvironment=SYNC_SECRET=%s\n' "$SYNC_SECRET" > "$D/sync.conf"
-printf '[Service]\nEnvironment=APP_KEY=%s\n' "$APP_KEY" > "$D/appkey.conf"
+# APP_KEY retirado: el fallback de firma sin token quedó CERRADO (toda petición exige el
+# token de Key Attestation). Se borra cualquier appkey.conf legacy para no reabrir el hueco.
+rm -f "$D/appkey.conf"
 printf '[Service]\nEnvironment=PUBLISH_KEYS=%s\n' "${PUBLISH_KEYS:-}" > "$D/publish.conf"
 chmod 600 "$D"/*.conf
 systemctl daemon-reload
