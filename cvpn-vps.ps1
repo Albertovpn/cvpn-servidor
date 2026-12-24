@@ -50,8 +50,9 @@ if ($Accion -eq 'respaldar') {
     Write-Host '>> Secretos y certificado de Cloudflare'
     $sync = Invoke-Remoto $VPS "systemctl show cvpn-tiempo -p Environment | tr ' ' '\n' | sed -n 's/^\(Environment=\)\?SYNC_SECRET=//p' | tail -1"
     $pub = Invoke-Remoto $VPS "sed -n 's/^Environment=PUBLISH_KEYS=//p' /etc/systemd/system/cvpn-tiempo.service.d/publish.conf"
-    if (-not $sync -or -not $pub) { throw 'No se pudieron leer SYNC_SECRET / PUBLISH_KEYS' }
-    [IO.File]::WriteAllText("$resp\secretos.env", "SYNC_SECRET=$($sync.Trim())`nPUBLISH_KEYS=$($pub.Trim())`n")   # LF y sin BOM: lo lee bash
+    $tks = Invoke-Remoto $VPS "sed -n 's/^GH_TOKEN_SALDOS=//p' /etc/cvpn-copia.env"
+    if (-not $sync -or -not $pub -or -not $tks) { throw 'No se pudieron leer SYNC_SECRET / PUBLISH_KEYS / GH_TOKEN_SALDOS' }
+    [IO.File]::WriteAllText("$resp\secretos.env", "SYNC_SECRET=$($sync.Trim())`nPUBLISH_KEYS=$($pub.Trim())`nGH_TOKEN_SALDOS=$($tks.Trim())`n")   # LF y sin BOM: lo lee bash
     foreach ($f in 'origin.pem', 'origin.key') { Copy-Remoto "root@${VPS}:/etc/caddy/cf-origin/$f" "$resp\cf-origin\$f" }
     Write-Host ">> Respaldo listo en $resp"
     Write-Host '   Guarda también una copia de esa carpeta fuera del PC (USB, nube privada).'
@@ -60,7 +61,7 @@ if ($Accion -eq 'respaldar') {
 
 # ---- subir a GitHub (repo público Albertovpn/cvpn-servidor) ----
 # Token y clave de respaldo en una carpeta cloudflare\ (gh-token.txt, clave-respaldo.txt).
-# Solo se sube código sin secretos; los secretos van CIFRADOS en secretos.enc. Los saldos no se suben.
+# Solo se sube código sin secretos; los secretos van CIFRADOS en secretos.enc. Los saldos los sube la VPS a otro repositorio (copia-saldos.js).
 if ($Accion -eq 'subir') {
     $cf = @((Join-Path $base '..\cloudflare'), (Join-Path $base '..\..\cloudflare'),
         "$env:USERPROFILE\Downloads\Telegram Desktop\ConnectionVPN\ConnectionVPN\cloudflare") |
@@ -78,7 +79,7 @@ if ($Accion -eq 'subir') {
         Write-Host "   subido $nombre"
     }
     Write-Host '>> Subiendo a GitHub'
-    foreach ($f in 'server.js', 'package.json', 'reinstalar.sh', 'cvpn-gen', 'instalar-vps-nueva.sh', 'cvpn-vps.ps1', 'README.md') {
+    foreach ($f in 'server.js', 'copia-saldos.js', 'package.json', 'reinstalar.sh', 'cvpn-gen', 'instalar-vps-nueva.sh', 'cvpn-vps.ps1', 'README.md') {
         Send-Archivo $f ([IO.File]::ReadAllBytes("$base\$f"))
     }
     if (-not (Test-Path "$cf\clave-respaldo.txt")) { Write-Host '   (sin clave-respaldo.txt: no se sube secretos.enc)'; return }
@@ -115,7 +116,7 @@ if ($Accion -eq 'restaurar') {
     return
 }
 
-Copy-Remoto @("$base\server.js", "$base\package.json", "$base\cvpn-gen", "$base\reinstalar.sh") "root@${IP}:$R/"
+Copy-Remoto @("$base\server.js", "$base\copia-saldos.js", "$base\package.json", "$base\cvpn-gen", "$base\reinstalar.sh") "root@${IP}:$R/"
 Copy-Remoto @("$resp\secretos.env", "$resp\cf-origin", "$resp\datos") "root@${IP}:$R/respaldo/"
 Write-Host '>> Instalando...'
 Invoke-Remoto $IP "cd $R && sed -i 's/\r`$//' reinstalar.sh cvpn-gen respaldo/secretos.env && bash reinstalar.sh"
