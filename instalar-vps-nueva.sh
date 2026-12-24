@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
-# ConnectionVPN - instalación en UNA línea en una VPS nueva (Ubuntu/Debian, como root):
+# ConnectionVPN - instala en UNA línea todo lo de la app en una VPS (Ubuntu/Debian, como root):
 #
-#   curl -fsSL https://raw.githubusercontent.com/Albertovpn/cvpn-servidor/main/instalar-vps-nueva.sh | bash -s principal
-#   curl -fsSL https://raw.githubusercontent.com/Albertovpn/cvpn-servidor/main/instalar-vps-nueva.sh | bash -s respaldo
+#   curl -fsSL https://raw.githubusercontent.com/Albertovpn/cvpn-servidor/main/instalar-vps-nueva.sh | bash
 #
-# Antes: en Cloudflare apunta el subdominio de esa VPS a su IP nueva (ver README).
-# Te pedirá la CLAVE DE RESPALDO: descifra secretos.enc (secretos + certificado de
-# Cloudflare). Los datos (JSON, saldos, bloqueos) llegan solos desde la otra VPS.
+# Antes: en Cloudflare apunta los dos dominios a la IP nueva (ver README).
+# Pide la CLAVE DE RESPALDO: descifra secretos.enc (secretos + certificado de Cloudflare).
+# Los saldos no están en GitHub: se devuelven desde el PC con "cvpn-vps.ps1 restaurar <IP>".
 # No borra nada.
 set -e
-ROL="$1"
-[ "$ROL" = principal ] || [ "$ROL" = respaldo ] || { echo "Uso: ... | bash -s principal|respaldo"; exit 1; }
 [ "$(id -u)" = 0 ] || { echo "Ejecútalo como root"; exit 1; }
 REPO="https://raw.githubusercontent.com/Albertovpn/cvpn-servidor/main"
 DIR=/root/cvpn-instalar
@@ -36,5 +33,5 @@ unset CVPN_CLAVE
 
 sed -i 's/\r$//' reinstalar.sh cvpn-gen respaldo/secretos.env
 umask 022   # lo normal para instalar (Caddy y el servicio tienen que leer sus archivos)
-bash reinstalar.sh "$ROL"
+bash reinstalar.sh </dev/null
 echo "   Los secretos descifrados quedan en $DIR/respaldo (no se borran solos)."
