@@ -3,10 +3,11 @@
 # (SSV de AdMob), JSON de servidores, publicación del Gen y Caddy en el 443.
 #
 #   bash reinstalar.sh           # instala (se puede repetir: no pisa los datos)
-#   bash reinstalar.sh saldos    # solo devuelve los datos de respaldo/datos
+#   bash reinstalar.sh saldos    # solo devuelve los saldos (de GitHub y de respaldo/datos)
+#   bash reinstalar.sh copia     # solo activa la copia de saldos cada hora en GitHub
 #
 # Lo lanzan instalar-vps-nueva.sh (curl) o, desde el PC, "cvpn-vps.ps1 reinstalar <IP>".
-# Necesita al lado: server.js, package.json, cvpn-gen y respaldo/ (secretos.env, cf-origin/ y,
+# Necesita al lado: server.js, copia-saldos.js, package.json, cvpn-gen y respaldo/ (secretos.env, cf-origin/ y,
 # si viene del PC, datos/). No borra nada ni toca los puertos del VPN.
 set -e
 cd "$(dirname "$0")"
@@ -28,15 +29,11 @@ NODE="/opt/node20/bin/node"
 
 # Devuelve saldos, registros, bloqueos y JSON por /sync del propio servidor: se queda con el
 # contador MAYOR y la versión más nueva, así que repetirlo no quita ni duplica tiempo.
-restaurar_datos() {
-  if [ ! -f respaldo/datos/store.json ]; then
-    echo "   SIN SALDOS: desde el PC ejecuta  .\\cvpn-vps.ps1 restaurar <IP de esta VPS>"
-    return 0
-  fi
-  SYNC_SECRET="$SYNC_SECRET" PUERTO="$PUERTO" "$NODE" - <<'EOF'
+fusionar() {
+  SYNC_SECRET="$SYNC_SECRET" PUERTO="$PUERTO" "$NODE" - "$1" <<'EOF'
 const fs = require('fs'), http = require('http'), b = {};
 for (const k of ['store', 'registros', 'bloqueos', 'config'])
-  try { b[k] = JSON.parse(fs.readFileSync(`respaldo/datos/${k}.json`, 'utf8')); } catch (e) { console.log(`   aviso: sin ${k}.json`); }
+  try { b[k] = JSON.parse(fs.readFileSync(`${process.argv[2]}/${k}.json`, 'utf8')); } catch (e) {}
 if (!b.store) { console.error('   store.json dañado: no se restauran los saldos'); process.exit(1); }
 const req = http.request({ host: '127.0.0.1', port: process.env.PUERTO, method: 'POST',
   path: '/sync?secret=' + encodeURIComponent(process.env.SYNC_SECRET) }, (r) => {
@@ -51,8 +48,58 @@ req.on('error', (e) => { console.error('   ' + e.message); process.exit(1); });
 req.end(JSON.stringify(b));
 EOF
 }
+RESTAURADO=no
+restaurar_datos() {
+  if [ -n "$GH_TOKEN_SALDOS" ]; then
+    echo "   copia de GitHub:"
+    if GH_TOKEN_SALDOS="$GH_TOKEN_SALDOS" SYNC_SECRET="$SYNC_SECRET" "$NODE" copia-saldos.js bajar respaldo/github \
+      && fusionar respaldo/github; then RESTAURADO=si; fi
+  fi
+  if [ -f respaldo/datos/store.json ]; then
+    echo "   copia del PC:"
+    if fusionar respaldo/datos; then RESTAURADO=si; fi
+  fi
+  if [ $RESTAURADO = no ]; then echo "   OJO: NO SE HAN RESTAURADO SALDOS (mira los mensajes de arriba)"; fi
+}
 
-if [ "$1" = saldos ]; then restaurar_datos; exit $?; fi
+# Copia cada hora. El token solo sirve para el repositorio de los saldos.
+activar_copia() {
+  [ -n "$GH_TOKEN_SALDOS" ] || { echo "   sin GH_TOKEN_SALDOS: no hay copia automática"; return 0; }
+  cp copia-saldos.js "$DESTINO"/
+  (umask 077; printf 'GH_TOKEN_SALDOS=%s\nSYNC_SECRET=%s\n' "$GH_TOKEN_SALDOS" "$SYNC_SECRET" > /etc/cvpn-copia.env)
+  cat > /etc/systemd/system/cvpn-copia.service <<EOF
+[Unit]
+Description=ConnectionVPN copia de saldos en GitHub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/cvpn-copia.env
+ExecStart=$NODE $DESTINO/copia-saldos.js subir
+EOF
+  cat > /etc/systemd/system/cvpn-copia.timer <<EOF
+[Unit]
+Description=ConnectionVPN copia de saldos cada hora
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now cvpn-copia.timer >/dev/null 2>&1
+  systemctl start cvpn-copia.service || true
+  journalctl -u cvpn-copia -n 3 --no-pager -o cat
+}
+
+case "$1" in
+  saldos) restaurar_datos; [ $RESTAURADO = si ]; exit $? ;;
+  copia)  activar_copia; exit $? ;;
+esac
 
 case "$(uname -m)" in
   x86_64)  A_NODE=x64;   A_CADDY=amd64 ;;
@@ -115,6 +162,8 @@ systemctl restart cvpn-tiempo
 for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fs "127.0.0.1:$PUERTO/salud" >/dev/null && break; sleep 1; done
 curl -fs "127.0.0.1:$PUERTO/salud"; echo
 restaurar_datos
+# Sin saldos restaurados no se activa: subiría un servidor casi vacío encima de la copia buena.
+if [ $RESTAURADO = si ]; then activar_copia; else echo "   Copia automática SIN activar (luego: bash reinstalar.sh copia)"; fi
 
 echo ">> [4/6] Cortafuegos (443 y $PUERTO)"
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
