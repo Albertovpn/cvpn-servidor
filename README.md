@@ -4,17 +4,26 @@ Lleva el saldo de tiempo de cada móvil, confirma los anuncios de AdMob y entreg
 servidores. Todo corre en **una VPS**.
 
 ## Si pierdes la VPS
-1. En Cloudflare apunta a la IP nueva: `fgst6…` (nube **gris**) y `q9lno…` (nube **naranja**).
+1. En Cloudflare apunta a la IP nueva: `fgst6…` y `gdgwd…` (nube **gris**) y `q9lno…` (nube **naranja**).
 2. En la VPS nueva (Ubuntu/Debian), como root:
    ```
    curl -fsSL https://raw.githubusercontent.com/Albertovpn/cvpn-servidor/main/instalar-vps-nueva.sh | bash
    ```
-   Pide la **clave de respaldo**.
-3. En el PC, dentro de esta carpeta, devuelve los saldos: `.\cvpn-vps.ps1 restaurar <IP nueva>`
-4. Publica **una vez** desde el Gen (la clave del JSON no se guarda en el respaldo a propósito).
+   Pide la **clave de respaldo** y devuelve también los saldos de la última copia.
+   Si este repositorio está **privado**, usa esta otra línea, que pide además un token de
+   GitHub con permiso de lectura (*Contents: Read*) sobre `cvpn-servidor`:
+   ```
+   read -rsp "Token: " CVPN_TOKEN; export CVPN_TOKEN; curl -fsSL -H "Authorization: Bearer $CVPN_TOKEN" -H "Accept: application/vnd.github.raw+json" https://api.github.com/repos/Albertovpn/cvpn-servidor/contents/instalar-vps-nueva.sh | bash
+   ```
+3. Publica **una vez** desde el Gen (la clave del JSON no se guarda en el respaldo a propósito).
 
-La app no hay que actualizarla: usa los dominios, no la IP. Los saldos vuelven como estaban en
-la última copia. Los pasos 2 y 3 se pueden hacer juntos desde el PC: `.\cvpn-vps.ps1 reinstalar <IP nueva>`.
+La app no hay que actualizarla: usa los dominios, no la IP. También se puede instalar todo
+desde el PC: `.\cvpn-vps.ps1 reinstalar <IP nueva>`.
+
+## Copia de los saldos
+La VPS la sube cada hora, cifrada y solo si algo cambió, al repositorio privado `cvpn-saldos.`
+(acaba en punto). Ver la última: `journalctl -u cvpn-copia -n 5`. Usa un token de GitHub que
+**caduca**: al renovarlo, cámbialo en `/etc/cvpn-copia.env` y haz `respaldar` y `subir`.
 
 **No incluye el VPN** (cuentas SSH, x-ui, stunnel…): eso va aparte.
 
